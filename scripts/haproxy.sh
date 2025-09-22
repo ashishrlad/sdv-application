@@ -3,7 +3,28 @@
 # Exit on any error
 set -e
 
+# --- Script to Install and Configure HAProxy for K8s Control Plane ---
+
+# Usage: ./haproxy.sh --virtual-ip <VIP> --master-ips "ip1 ip2 ip3"
+
+# --- Parse Command-Line Arguments ---
+while [[ "$#" -gt 0 ]]; do
+    case $1 in
+        --virtual-ip) VIRTUAL_IP="$2"; shift ;;
+        --master-ips) MASTER_IPS=($2); shift ;;
+        *) echo "Unknown parameter passed: $1"; exit 1 ;;
+    esac
+    shift
+done
+
+if [ -z "$VIRTUAL_IP" ] || [ ${#MASTER_IPS[@]} -eq 0 ]; then
+    echo "Usage: $0 --virtual-ip <VIP> --master-ips \"ip1 ip2 ip3\""
+    exit 1
+fi
+
 echo "--- Installing and Configuring HAProxy ---"
+echo "Virtual IP: $VIRTUAL_IP"
+echo "Master Nodes: ${MASTER_IPS[@]}"
 
 # 1. Install HAProxy
 if ! command -v haproxy &> /dev/null; then
@@ -13,89 +34,40 @@ else
     echo "HAProxy is already installed."
 fi
 
-# 2. Generate self-signed SSL certificate
-echo "Generating self-signed SSL certificate..."
-sudo mkdir -p /etc/haproxy/certs
-sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
-    -keyout /etc/haproxy/certs/haproxy.key \
-    -out /etc/haproxy/certs/haproxy.crt \
-    -subj "/CN=localhost"
-sudo bash -c 'cat /etc/haproxy/certs/haproxy.key /etc/haproxy/certs/haproxy.crt > /etc/haproxy/certs/haproxy.pem'
+# 2. Configure HAProxy for K8s API Server
+echo "Configuring HAProxy for Kubernetes control plane..."
 
+# Create the HAProxy configuration file
+sudo tee /etc/haproxy/haproxy.cfg > /dev/null <<EOF
+frontend kubernetes-frontend
+    bind $VIRTUAL_IP:6443
+    mode tcp
+    option tcplog
+    default_backend kubernetes-backend
 
-# 3. Configure HAProxy
-# This will overwrite the config file, which is what we want to ensure our config is applied.
-sudo tee /etc/haproxy/haproxy.cfg <<EOF
-global
-    log /dev/log    local0
-    log /dev/log    local1 notice
-    chroot /var/lib/haproxy
-    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
-    stats timeout 30s
-    user haproxy
-    group haproxy
-    daemon
-
-defaults
-    log     global
-    mode    http
-    option  httplog
-    option  dontlognull
-    timeout connect 5000
-    timeout client  50000
-    timeout server  50000
-    errorfile 400 /etc/haproxy/errors/400.http
-    errorfile 403 /etc/haproxy/errors/403.http
-    errorfile 408 /etc/haproxy/errors/408.http
-    errorfile 500 /etc/haproxy/errors/500.http
-    errorfile 502 /etc/haproxy/errors/502.http
-    errorfile 503 /etc/haproxy/errors/503.http
-    errorfile 504 /etc/haproxy/errors/504.http
-
-frontend http_front
-   bind *:80
-   bind *:443 ssl crt /etc/haproxy/certs/haproxy.pem
-   #bind *:30090 ssl crt /etc/haproxy/certs/haproxy.pem
-   stats uri /haproxy?stats
-
-   #acl is_minio dst_port 30090
-   #acl path_minio path_beg /minio
-   acl path_grafana path_beg /grafana
-   acl path_prometheus path_beg /prometheus
-
-   #use_backend minio_back if path_minio
-   use_backend grafana_back if path_grafana
-   use_backend prometheus_back if path_prometheus
-   default_backend http_back
-
-
-frontend http_minio
-   bind *:4443 ssl crt /etc/haproxy/certs/haproxy.pem
-   mode http
-   default_backend minio-backend
- 
-backend minio-backend
-    mode http
+backend kubernetes-backend
+    mode tcp
     balance roundrobin
-    server minio-server 127.0.0.1:30090 check
-
-
-backend http_back
-   server web_app 127.0.0.1:30080 check
-
-#backend minio_back
-   #server minio_server 127.0.0.1:9001 check
-   #server minio_server 127.0.0.1:30090 check
-
-backend grafana_back
-   server grafana_server 127.0.0.1:30092 check
-
-backend prometheus_back
-   server prometheus_server 127.0.0.1:30091 check
+    option tcp-check
 EOF
 
-# 4. Enable and start HAProxy
+# Add each master node to the backend configuration
+for i in "${!MASTER_IPS[@]}"; do
+    sudo tee -a /etc/haproxy/haproxy.cfg > /dev/null <<EOF
+    server master-$i ${MASTER_IPS[$i]}:6443 check fall 3 rise 2
+EOF
+done
+
+# 3. Allow HAProxy to bind to the VIP
+# This is necessary to allow a process to bind to an IP that it doesn't own
+if ! sysctl net.ipv4.ip_nonlocal_bind | grep -q "1"; then
+    echo "net.ipv4.ip_nonlocal_bind = 1" | sudo tee -a /etc/sysctl.conf
+    sudo sysctl -p
+fi
+
+# 4. Restart HAProxy to apply changes
+echo "Restarting HAProxy..."
 sudo systemctl enable haproxy
 sudo systemctl restart haproxy
 
-echo "--- HAProxy Installation and Configuration Finished ---"
+echo "--- HAProxy Setup Finished ---"

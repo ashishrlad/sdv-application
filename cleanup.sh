@@ -7,16 +7,34 @@ set -e
 LOG_FILE="cleanup-$(date +%Y%m%d-%H%M%S).log"
 exec &> >(tee -a "$LOG_FILE")
 
-echo "Starting cleanup..."
+echo "--- Starting HA Kubernetes Cluster Cleanup ---"
 
+# --- User Input ---
+read -p "Enter the IP addresses of the master nodes, separated by spaces: " -a MASTER_IPS
+read -p "Enter the IP addresses of the worker nodes, separated by spaces: " -a WORKER_IPS
+
+ALL_NODES=("${MASTER_IPS[@]}" "${WORKER_IPS[@]}")
+
+# --- Reset all nodes ---
+echo "--- Resetting kubeadm on all nodes ---"
+for node_ip in "${ALL_NODES[@]}"; do
+    echo "Resetting node: $node_ip"
+    ssh $node_ip "sudo kubeadm reset -f"
+done
+
+# --- Cleanup master nodes ---
+echo "--- Cleaning up master nodes ---"
+for master_ip in "${MASTER_IPS[@]}"; do
+    echo "Cleaning up master node: $master_ip"
+    ssh $master_ip "sudo apt-get purge -y haproxy && sudo rm -rf /etc/haproxy"
+done
+
+# --- Local Cleanup ---
+echo "--- Performing local cleanup on this machine ---"
 # Stop and disable kubelet
 echo "Stopping and disabling kubelet..."
 sudo systemctl stop kubelet || echo "kubelet not found, skipping..."
 sudo systemctl disable kubelet || echo "kubelet not found, skipping..."
-
-# Reset kubeadm
-echo "Resetting kubeadm..."
-sudo kubeadm reset -f || echo "kubeadm not found, skipping..."
 
 # Remove kubernetes packages
 echo "Removing Kubernetes packages..."
@@ -46,4 +64,4 @@ echo "Searching for and removing any remaining kubelet binaries..."
 sudo find / -name "kubelet" -type f -delete
 
 echo "Cleanup complete."
-echo "Note: /data/mysql-db-data/ and /data/minio-storage/ have not been removed."
+echo "Note: /data/mysql-db-data/ and /data/minio-storage/ have not been removed on the respective nodes."
